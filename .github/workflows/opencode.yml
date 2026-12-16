@@ -1,0 +1,218 @@
+name: OpenCode V2 Server
+
+on:
+  workflow_dispatch:
+
+jobs:
+  opencode:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Install OpenCode V2
+        run: |
+          set -e
+          curl -fsSL https://opencode.ai/v2/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Dependencies
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-client jq curl >/dev/null
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          # Official tunnl.gg SSH host key
+          echo "proxy.tunnl.gg ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3HFkIcqgWI6Sa1E31KiUbcfcrX/5MZl4LnaQnUYL8K" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Start OpenCode Service
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.OPENCODE_SERVER_PASSWORD }}
+        run: |
+          set -e
+
+          opencode service set hostname 127.0.0.1
+          opencode service set port 4096
+          opencode service start >/dev/null 2>&1
+
+          READY=false
+
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:4096 >/dev/null 2>&1; then
+              READY=true
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "$READY" != "true" ]; then
+            echo "OpenCode failed to start."
+            exit 1
+          fi
+
+          echo "OpenCode service is ready."
+
+      - name: Start tunnl.gg Tunnel
+        run: |
+          set -e
+
+          rm -f /tmp/tunnl.jsonl
+
+          ssh -n -T \
+            -i ~/.ssh/id_ed25519 \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/known_hosts" \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -o ExitOnForwardFailure=yes \
+            -R 80:127.0.0.1:4096 \
+            proxy.tunnl.gg output=json \
+            >/tmp/tunnl.jsonl 2>&1 &
+
+          echo $! >/tmp/tunnl.pid
+
+          PUBLIC_URL=""
+
+          for i in {1..60}; do
+
+            PUBLIC_URL=$(
+              grep '"event":"tunnel"' /tmp/tunnl.jsonl 2>/dev/null \
+              | head -n 1 \
+              | jq -r '.url // empty' 2>/dev/null || true
+            )
+
+            if [ -n "$PUBLIC_URL" ]; then
+              break
+            fi
+
+            if ! kill -0 "$(cat /tmp/tunnl.pid)" 2>/dev/null; then
+              echo "Tunnel process stopped."
+              cat /tmp/tunnl.jsonl
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          if [ -z "$PUBLIC_URL" ]; then
+            echo "Failed to obtain public URL."
+            cat /tmp/tunnl.jsonl
+            exit 1
+          fi
+
+          echo "PUBLIC_URL=$PUBLIC_URL" >> "$GITHUB_ENV"
+
+          echo ""
+          echo "================================"
+          echo "OPENCODE SERVER:"
+          echo "$PUBLIC_URL"
+          echo "================================"
+
+          {
+            echo "# OpenCode V2 Server"
+            echo ""
+            echo "## Server URL"
+            echo ""
+            echo "$PUBLIC_URL"
+            echo ""
+            echo "[Open OpenCode Server]($PUBLIC_URL)"
+            echo ""
+            echo "Status: Connected"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Generate Pairing Link
+        run: |
+          set +e
+
+          echo "Generating pairing link..."
+
+          opencode pair --url "$PUBLIC_URL" \
+            >/tmp/pairing.log 2>&1
+
+          STATUS=$?
+
+          set -e
+
+          PAIR_LINK=$(
+            grep -Eo 'https://[^[:space:]]+' /tmp/pairing.log \
+            | head -n 1 || true
+          )
+
+          echo ""
+          echo "========== PAIRING OUTPUT =========="
+          cat /tmp/pairing.log
+          echo "===================================="
+
+          {
+            echo ""
+            echo "## Pairing"
+            echo ""
+
+            if [ -n "$PAIR_LINK" ]; then
+              echo "### Pairing Link"
+              echo ""
+              echo "$PAIR_LINK"
+              echo ""
+              echo "[Open Pairing Link]($PAIR_LINK)"
+            else
+              echo "No pairing URL detected."
+              echo ""
+              echo "### Command Output"
+              echo '```text'
+              cat /tmp/pairing.log
+              echo '```'
+            fi
+
+            echo ""
+
+            if [ "$STATUS" -eq 0 ]; then
+              echo "Pairing command completed successfully."
+            else
+              echo "Pairing command failed with exit code $STATUS."
+            fi
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$STATUS" -ne 0 ]; then
+            exit "$STATUS"
+          fi
+
+      - name: Keep Server Alive
+        if: always()
+        run: |
+          if [ ! -f /tmp/tunnl.pid ]; then
+            echo "Tunnel process not found."
+            exit 1
+          fi
+
+          PID=$(cat /tmp/tunnl.pid)
+
+          echo "OpenCode server is running."
+
+          while kill -0 "$PID" 2>/dev/null; do
+
+            sleep 600
+
+            if ! kill -0 "$PID" 2>/dev/null; then
+              break
+            fi
+
+            if [ -n "$PUBLIC_URL" ]; then
+              curl -sS \
+                --max-time 20 \
+                -H "tunnl-skip-browser-warning: 1" \
+                -o /dev/null \
+                "$PUBLIC_URL/" || true
+            fi
+
+          done
+
+          echo "Tunnel connection stopped."
+          cat /tmp/tunnl.jsonl
+          exit 1
